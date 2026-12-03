@@ -20,13 +20,19 @@ ALLOWED_REPORT_KEYS = frozenset({
     "threads_without_gold",
     "gold_rows_unmatched",
     "action_accuracy",
+    "action_accuracy_ci",
     "intent_accuracy",
+    "intent_accuracy_ci",
     "missed_escalations",
     "missed_escalation_rate",
+    "missed_escalation_rate_ci",
     "false_escalations",
     "false_escalation_rate",
+    "false_escalation_rate_ci",
     "needs_person_share",
+    "needs_person_share_ci",
     "tier_shares",
+    "tier_shares_ci",
     "cost_per_1000_threads",
     "prices",
     "prices_are_placeholders",
@@ -36,6 +42,23 @@ ALLOWED_REPORT_KEYS = frozenset({
     "threshold",
     "total_usd_spent",
     "p95_latency_ms",
+    "larger_mode",
+    "larger_model",
+    "larger_prompt_version",
+    "larger_post_merge_eval",
+    "larger_input_tokens",
+    "larger_output_tokens",
+    "larger_cache_write_tokens",
+    "larger_cache_read_tokens",
+    "larger_confirmed_usd",
+    "larger_unconfirmed_usd",
+    "max_spend_usd",
+    "monthly_cap_usd",
+    "month_to_date_usd",
+    "larger_stopped_by",
+    "larger_answered",
+    "larger_reservation_exceeded",
+    "larger_fallbacks",
 })
 
 REQUIRED_REPORT_KEYS = frozenset({
@@ -109,9 +132,41 @@ def _load_and_validate_report(path: Path, label: str) -> Dict[str, Any]:
     _validate_numeric_map("prices", data["prices"], allow_none=False)
     _validate_numeric_map("p95_latency_ms", data.get("p95_latency_ms"), allow_none=True)
 
-    # Ensure every remaining top-level value is strictly primitive numeric/bool/None (no leaked text/lists)
+    _ci_list_keys = {
+        "action_accuracy_ci",
+        "intent_accuracy_ci",
+        "missed_escalation_rate_ci",
+        "false_escalation_rate_ci",
+        "needs_person_share_ci",
+    }
+    _meta_str_keys = {"split", "larger_mode", "larger_model", "larger_prompt_version", "larger_stopped_by"}
+
+    # Ensure every remaining top-level value is strictly aggregate-only (no leaked text/IDs)
     for k, v in data.items():
-        if k in ("tier_shares", "prices", "p95_latency_ms", "split"):
+        if k in ("tier_shares", "prices", "p95_latency_ms"):
+            continue
+        if k in _meta_str_keys:
+            if v is not None and (not isinstance(v, str) or len(v) > 64):
+                raise BenchmarkReportError("%s report field %r has invalid metadata value" % (label, k))
+            continue
+        if k in _ci_list_keys:
+            if v is not None and (
+                not isinstance(v, list)
+                or len(v) != 2
+                or any(isinstance(x, bool) or not isinstance(x, (int, float)) for x in v)
+            ):
+                raise BenchmarkReportError("%s report field %r must be a 2-float CI list" % (label, k))
+            continue
+        if k == "tier_shares_ci":
+            if v is not None and not isinstance(v, dict):
+                raise BenchmarkReportError("%s report field tier_shares_ci must be an object" % label)
+            continue
+        if k == "larger_fallbacks":
+            if v is not None and (
+                not isinstance(v, dict)
+                or any(isinstance(fv, bool) or not isinstance(fv, int) for fv in v.values())
+            ):
+                raise BenchmarkReportError("%s report field larger_fallbacks must be int counts" % label)
             continue
         if v is not None and not isinstance(v, (int, float, bool)):
             raise BenchmarkReportError(

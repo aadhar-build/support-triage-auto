@@ -395,6 +395,7 @@ class LlmLargerTier(LabellingTier):
         if model not in MODEL_PRICING_PER_1M:
             raise ValueError("unpriced/unknown model %r" % (model,))
         self.model = model
+        self.model_id = model
         self.max_tokens = max_tokens
         self.budget_guard = budget_guard or BudgetGuard()
         self._transport = _resolve_transport(transport, api_key, timeout_s, max_retries)
@@ -444,6 +445,7 @@ class LlmAgentTier(AgentTier):
         if model not in MODEL_PRICING_PER_1M:
             raise ValueError("unpriced/unknown model %r" % (model,))
         self.model = model
+        self.model_id = model
         self.max_tokens = max_tokens
         self.budget_guard = budget_guard or BudgetGuard()
         self._transport = _resolve_transport(transport, api_key, timeout_s, max_retries)

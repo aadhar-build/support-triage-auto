@@ -7,3 +7,7 @@ factory/jobs/
 .worktrees/
 .triage-spend-*.json
 reports/
+web/node_modules/
+web/dist/
+backend/bin/
+replay.html

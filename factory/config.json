@@ -1,20 +1,32 @@
 {
-  "concurrency": 1,
+  "version": "v1.2-two-phase",
+  "baseline": "factory/baseline-v1.json",
+  "owner_name": "Aadhar",
+  "lanes": {"clarify": 3, "build": 2},
   "max_rounds": 2,
   "base_branch": "main",
   "merge_method": "squash",
   "checks_timeout_s": 1200,
   "labels": {
     "queue": "factory",
-    "needs_info": "factory:needs-info",
+    "needs_info": "needs-input",
     "needs_human": "factory:needs-human",
-    "escaped": "factory:escaped"
+    "escaped": "factory:escaped",
+    "ready_for_agent": "ready-for-agent"
   },
   "models": {
     "intake": "opus",
     "spec-writer": "opus",
     "builder": "opus",
     "approver": "opus"
+  },
+  "workers": {
+    "timeout_s": 1800,
+    "builder_models": {
+      "claude": ["opus"],
+      "codex": ["gpt-6.1-terra"]
+    },
+    "roles": {}
   },
   "routing": {
     "low": {
@@ -44,12 +56,15 @@
     ".github/",
     "data/split.json",
     "evals/thresholds.json",
+    "evals/drift.json",
     "evals/gold/",
     "policies/",
+    "brands/",
     "scenarios/"
   ],
   "always_in_scope": [],
-  "automerge_allowlist": [
+  "automerge_allowlist": [],
+  "automerge_allowlist_paused": [
     "docs/*",
     "*.md",
     "tests/*",
