@@ -152,6 +152,105 @@ class TestRunEval(CliTestBase):
                 self.assertNotIn("Traceback", proc.stderr)
                 self.assertFalse(out.exists())
 
+    def test_baseline_only_bypasses_router_and_larger_agent(self):
+        out = self.dir / "nested_dir" / "baseline.json"
+        proc = self.run_cli(
+            "--tier-mode", "fake",
+            "--baseline-only",
+            "--threshold", "0.0",
+            "--price-cheap", "0",
+            "--price-larger", "0",
+            "--price-agent", "0",
+            out=out,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertTrue(out.exists())
+        data = json.loads(out.read_text(encoding="utf-8"))
+        self.assertEqual(data["tier_shares"], {"cheap": 1.0, "larger": 0.0, "agent": 0.0})
+        self.assertFalse(data["prices_are_placeholders"])
+        self.assertEqual(data["cost_per_1000_threads"], 0.0)
+
+    def test_error_exit_does_not_create_missing_parent_dir(self):
+        missing_parent = self.dir / "should_not_exist"
+        out = missing_parent / "report.json"
+        proc = self.run_cli("--threshold", "2.0", out=out)
+        self.assertEqual(proc.returncode, 2)
+        self.assertFalse(missing_parent.exists())
+        self.assertFalse(out.exists())
+
+    def test_live_mode_zero_call_division_guard_and_telemetry(self):
+        from unittest import mock
+        from triage import run_eval
+        from triage.llm_tiers import BudgetGuard, LlmAgentTier, LlmLargerTier
+
+        ledger = self.dir / ".triage-spend-test.json"
+        out = self.dir / "live_nested" / "cascade.json"
+        # Use a dataset with only praise (high-confidence cheap tier -> 0 larger calls, 1 agent call)
+        praise_csv = self.write(
+            "praise.csv",
+            TWCS_HEADER
+            + '5,cust_praise,True,Tue Oct 31 22:13:47 +0000 2017,"thanks, love it, awesome great job",,\n',
+        )
+        praise_gold = self.write(
+            "praise_gold.csv",
+            "thread_id,intent,action,should_escalate\n5,praise,answer,false\n",
+        )
+
+        def fake_transport(payload):
+            return {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_1",
+                    "name": "emit_triage_labels",
+                    "input": {
+                        "intent": "praise",
+                        "urgency": "low",
+                        "action": "answer",
+                        "confidence": 0.95,
+                        "policy_risk": False,
+                        "missing_evidence": False,
+                        "resolution_draft": "Thanks for the kind words!",
+                    },
+                }],
+                "usage": {"input_tokens": 1000, "output_tokens": 100},
+            }
+
+        orig_larger_init = LlmLargerTier.__init__
+        orig_agent_init = LlmAgentTier.__init__
+
+        def patched_larger_init(self_tier, *a, **kw):
+            kw.setdefault("transport", fake_transport)
+            return orig_larger_init(self_tier, *a, **kw)
+
+        def patched_agent_init(self_tier, *a, **kw):
+            kw.setdefault("transport", fake_transport)
+            return orig_agent_init(self_tier, *a, **kw)
+
+        with mock.patch.object(LlmLargerTier, "__init__", patched_larger_init), \
+                mock.patch.object(LlmAgentTier, "__init__", patched_agent_init):
+            rc = run_eval.main([
+                "--data", str(praise_csv),
+                "--gold", str(praise_gold),
+                "--split-config", str(self.split),
+                "--tier-mode", "live",
+                "--threshold", "0.0",
+                "--budget-ledger", str(ledger),
+                "--max-run-usd", "5.0",
+                "--monthly-cap-usd", "20.0",
+                "--out", str(out),
+            ])
+        self.assertEqual(rc, 0)
+        data = json.loads(out.read_text(encoding="utf-8"))
+        # 0 calls to larger -> zero-call division guard sets prices["larger"] == 0.0
+        self.assertEqual(data["tier_shares"]["larger"], 0.0)
+        self.assertEqual(data["prices"]["larger"], 0.0)
+        self.assertGreater(data["prices"]["agent"], 0.0)
+        self.assertFalse(data["prices_are_placeholders"])
+        self.assertIsNotNone(data["total_usd_spent"])
+        self.assertGreater(data["total_usd_spent"], 0.0)
+        self.assertIsNone(data["p95_latency_ms"]["larger"])
+        self.assertIsNotNone(data["p95_latency_ms"]["agent"])
+
     def test_bad_topic_list_exits_2_before_data(self):
         rules = json.loads(FIXTURE_RULES.read_text(encoding="utf-8"))
         for name, topics in (("empty", []), ("missing", None)):
@@ -734,7 +833,5 @@ class TestBrand(CliTestBase):
         self.assertNotIn("brand", data)
         self.assertEqual(data["threads_routed"], 6)
         self.assertNotIn("brand_threads", proc.stdout)
-
-
 if __name__ == "__main__":
     unittest.main()

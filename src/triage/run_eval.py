@@ -35,7 +35,8 @@ import os
 import sys
 import uuid
 from datetime import datetime, timezone
-from typing import List, Optional
+from pathlib import Path
+from typing import Dict, List, Optional
 
 from triage import metrics as metrics_mod
 from triage.brand_rules import add_rules_args, load_rules_source
@@ -47,7 +48,7 @@ from triage.model_prices import PricesError, UnknownBillError, load_prices
 from triage.model_tier import MAX_RUN_SPEND_USD, PROMPT_VERSION, ClaudeCodeClient, \
     ModelLargerTier
 from triage.policy_check import RulesError
-from triage.router import DEFAULT_CONFIDENCE_THRESHOLD, route_threads
+from triage.router import DEFAULT_CONFIDENCE_THRESHOLD, RoutedThread, route_threads
 from triage.spend_log import SpendLog, SpendLogError, load_monthly_cap
 from triage.split import DEFAULT_SPLIT_PATH, SPLIT_NAMES, SplitConfigError, load_split_config, \
     split_threads
@@ -85,6 +86,12 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--price-cheap", type=float, default=PLACEHOLDER_PRICES["cheap"])
     p.add_argument("--price-larger", type=float, default=PLACEHOLDER_PRICES["larger"])
     p.add_argument("--price-agent", type=float, default=PLACEHOLDER_PRICES["agent"])
+    p.add_argument("--tier-mode", choices=("fake", "mock", "live"), default="fake")
+    p.add_argument("--baseline-only", action="store_true")
+    p.add_argument("--max-run-usd", type=float, default=5.0)
+    p.add_argument("--monthly-cap-usd", type=float, default=20.0)
+    p.add_argument("--budget-ledger", default=None)
+    p.add_argument("--agent-model", default="claude-sonnet-5-5")
     p.add_argument("--trace", default=None,
                    help="write an audit trace (JSON lines) to this path outside the repo")
     p.add_argument("--metrics-out", default=None,
@@ -218,6 +225,10 @@ def _run(args, model_client=None, clock=None) -> str:
     for name, price in prices.items():
         if not math.isfinite(price) or price < 0:
             raise _Fail("--price-%s must be a finite number >= 0, got %r" % (name, price))
+    if not math.isfinite(args.max_run_usd) or not (0.0 <= args.max_run_usd <= 20.0):
+        raise _Fail("--max-run-usd must be in [0, 20], got %r" % args.max_run_usd)
+    if not math.isfinite(args.monthly_cap_usd) or not (0.0 <= args.monthly_cap_usd <= 20.0):
+        raise _Fail("--monthly-cap-usd must be in [0, 20], got %r" % args.monthly_cap_usd)
     if not math.isfinite(args.max_spend_usd) or not 0 <= args.max_spend_usd <= MAX_RUN_SPEND_USD:
         raise _Fail("--max-spend-usd must be a finite number in [0, %.2f], got %r"
                     % (MAX_RUN_SPEND_USD, args.max_spend_usd))
@@ -281,37 +292,76 @@ def _run(args, model_client=None, clock=None) -> str:
                         % (args.split, args.brand))
     sample = random.Random(args.seed).sample(kept, min(args.sample_size, len(kept)))
 
+    total_usd_spent: Optional[float] = None
+    p95_latency_ms: Optional[Dict[str, Optional[float]]] = None
     cheap = CheapTier(prices["cheap"])
-    if real:
-        client = model_client if model_client is not None else ClaudeCodeClient(
-            args.larger_model, claude_bin=args.claude_bin)
-        larger = ModelLargerTier(client, cheap, model_prices, spend_log, args.larger_model,
-                                 run_id=uuid.uuid4().hex, split=args.split,
-                                 max_spend_usd=args.max_spend_usd,
-                                 price_per_call=prices["larger"])
-    else:
-        larger = FakeLargerTier(price_per_call=prices["larger"])
-    routed = route_threads(sample, cheap, larger, FakeAgentTier(prices["agent"]),
-                           threshold=args.threshold, topics=topics)
-    usage = {"larger_mode": args.larger, "larger_model": larger.model_id}
-    if real:
+
+    if args.baseline_only:
+        routed = []
+        for t in sample:
+            lab = cheap.label(t)
+            routed.append(RoutedThread(thread_id=t.root_tweet_id, labels=lab,
+                                       cheap_labels=lab, tiers=(cheap.name,)))
+        usage = {"larger_mode": "fake", "larger_model": None}
+    elif args.tier_mode == "live":
+        from triage.llm_tiers import (
+            BudgetExceededError,
+            BudgetGuard,
+            LlmAgentTier,
+            LlmLargerTier,
+        )
         try:
-            mtd = spend_log.month_to_date()
-        except SpendLogError:
-            mtd = None  # the run already happened; the report says the figure is unknown
-        usage.update(
-            larger_prompt_version=PROMPT_VERSION, larger_post_merge_eval=args.post_merge_eval,
-            larger_input_tokens=larger.input_tokens, larger_output_tokens=larger.output_tokens,
-            larger_cache_write_tokens=larger.cache_write_tokens,
-            larger_cache_read_tokens=larger.cache_read_tokens,
-            larger_confirmed_usd=larger.confirmed_usd,
-            larger_unconfirmed_usd=larger.unconfirmed_usd, max_spend_usd=args.max_spend_usd,
-            monthly_cap_usd=monthly_cap, month_to_date_usd=mtd,
-            larger_stopped_by=larger.stopped_by, larger_answered=larger.answered,
-            larger_reservation_exceeded=larger.reservation_exceeded,
-            larger_fallbacks=dict(larger.fallbacks))
+            guard = BudgetGuard(
+                ledger_path=args.budget_ledger,
+                max_run_usd=args.max_run_usd,
+                monthly_cap_usd=args.monthly_cap_usd,
+            )
+            larger = LlmLargerTier(model=args.larger_model, budget_guard=guard)
+            agent = LlmAgentTier(model=args.agent_model, budget_guard=guard)
+            routed = route_threads(sample, cheap, larger, agent,
+                                   threshold=args.threshold, topics=topics)
+        except (BudgetExceededError, ValueError, RuntimeError) as e:
+            raise _Fail(str(e))
+        prices = {
+            "cheap": prices["cheap"],
+            "larger": guard.avg_price_per_call("larger"),
+            "agent": guard.avg_price_per_call("agent"),
+        }
+        total_usd_spent = guard.run_spent_usd
+        p95_latency_ms = guard.p95_latency_ms()
+        usage = {"larger_mode": "live", "larger_model": args.larger_model}
+    else:
+        if real:
+            client = model_client if model_client is not None else ClaudeCodeClient(
+                args.larger_model, claude_bin=args.claude_bin)
+            larger = ModelLargerTier(client, cheap, model_prices, spend_log, args.larger_model,
+                                     run_id=uuid.uuid4().hex, split=args.split,
+                                     max_spend_usd=args.max_spend_usd,
+                                     price_per_call=prices["larger"])
+        else:
+            larger = FakeLargerTier(price_per_call=prices["larger"])
+        routed = route_threads(sample, cheap, larger, FakeAgentTier(prices["agent"]),
+                               threshold=args.threshold, topics=topics)
+        usage = {"larger_mode": args.larger, "larger_model": larger.model_id}
+        if real:
+            try:
+                mtd = spend_log.month_to_date()
+            except SpendLogError:
+                mtd = None  # the run already happened; the report says the figure is unknown
+            usage.update(
+                larger_prompt_version=PROMPT_VERSION, larger_post_merge_eval=args.post_merge_eval,
+                larger_input_tokens=larger.input_tokens, larger_output_tokens=larger.output_tokens,
+                larger_cache_write_tokens=larger.cache_write_tokens,
+                larger_cache_read_tokens=larger.cache_read_tokens,
+                larger_confirmed_usd=larger.confirmed_usd,
+                larger_unconfirmed_usd=larger.unconfirmed_usd, max_spend_usd=args.max_spend_usd,
+                monthly_cap_usd=monthly_cap, month_to_date_usd=mtd,
+                larger_stopped_by=larger.stopped_by, larger_answered=larger.answered,
+                larger_reservation_exceeded=larger.reservation_exceeded,
+                larger_fallbacks=dict(larger.fallbacks))
     report = score(routed, gold, prices, sample_size=args.sample_size, seed=args.seed,
-                   split=args.split, threshold=args.threshold, larger_usage=usage)
+                   split=args.split, threshold=args.threshold, larger_usage=usage,
+                   total_usd_spent=total_usd_spent, p95_latency_ms=p95_latency_ms)
     text = report_to_json(report) if args.format == "json" else report_to_markdown(report)
     if brand_counts is not None:
         text = _with_brand(text, args.format, brand_counts)
@@ -324,6 +374,7 @@ def _run(args, model_client=None, clock=None) -> str:
                       seed=args.seed)
         trace_records = write_trace(args.trace, (build_record(r, run) for r in routed))
     try:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         with open(args.out, "w", encoding="utf-8") as f:
             f.write(text)
     except OSError as e:

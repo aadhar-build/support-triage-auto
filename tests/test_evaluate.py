@@ -439,6 +439,34 @@ class TestReportOutput(unittest.TestCase):
                 for turn in t.turns:
                     self.assertNotIn(str(turn.tweet_id), out)
 
+    def test_optional_live_telemetry_fields(self):
+        routed = [rt(1, "delivery", "route", C)]
+        r_plain = score(routed, {}, {"cheap": 0.0, "larger": 0.0, "agent": 0.0})
+        self.assertIsNone(r_plain.total_usd_spent)
+        self.assertIsNone(r_plain.p95_latency_ms)
+        md_plain = report_to_markdown(r_plain)
+        self.assertNotIn("total_usd_spent", md_plain)
+        self.assertNotIn("p95_latency_ms", md_plain)
+
+        r_live = score(
+            routed,
+            {},
+            {"cheap": 0.0, "larger": 0.0005, "agent": 0.004},
+            total_usd_spent=0.1234,
+            p95_latency_ms={"cheap": None, "larger": 250.5, "agent": 710.0},
+        )
+        self.assertAlmostEqual(r_live.total_usd_spent, 0.1234)
+        self.assertEqual(r_live.p95_latency_ms, {"cheap": None, "larger": 250.5, "agent": 710.0})
+        data = json.loads(report_to_json(r_live))
+        self.assertAlmostEqual(data["total_usd_spent"], 0.1234)
+        self.assertEqual(data["p95_latency_ms"], {"cheap": None, "larger": 250.5, "agent": 710.0})
+        md_live = report_to_markdown(r_live)
+        self.assertIn("total_usd_spent", md_live)
+        self.assertIn("0.1234", md_live)
+        self.assertIn("p95_latency_ms.larger", md_live)
+        self.assertIn("250.5000", md_live)
+        self.assertIn("p95_latency_ms.agent", md_live)
+
 
 class TestLargerUsage(unittest.TestCase):
     ROUTED = [rt(1, "billing", "ask", CL), rt(2, "praise", "answer", C)]
