@@ -5,3 +5,5 @@ __pycache__/
 .venv/
 factory/jobs/
 .worktrees/
+.triage-spend-*.json
+reports/

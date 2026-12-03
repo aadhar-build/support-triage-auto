@@ -54,6 +54,8 @@ class Report:
     seed: Optional[int] = None
     split: Optional[str] = None
     threshold: Optional[float] = None
+    total_usd_spent: Optional[float] = None
+    p95_latency_ms: Optional[Dict[str, Optional[float]]] = None
 
 
 def load_gold(path) -> Dict[int, GoldRow]:
@@ -101,7 +103,8 @@ def _rate(num: int, den: int) -> Optional[float]:
 def score(routed: Sequence[RoutedThread], gold: Mapping[int, GoldRow],
           prices: Optional[Mapping[str, float]] = None, *, sample_size: Optional[int] = None,
           seed: Optional[int] = None, split: Optional[str] = None,
-          threshold: Optional[float] = None) -> Report:
+          threshold: Optional[float] = None, total_usd_spent: Optional[float] = None,
+          p95_latency_ms: Optional[Mapping[str, Optional[float]]] = None) -> Report:
     prices = dict(PLACEHOLDER_PRICES if prices is None else prices)
     tier_names = list(TIER_NAMES)
     for r in routed:
@@ -149,6 +152,8 @@ def score(routed: Sequence[RoutedThread], gold: Mapping[int, GoldRow],
         seed=seed,
         split=split,
         threshold=threshold,
+        total_usd_spent=total_usd_spent,
+        p95_latency_ms=dict(p95_latency_ms) if p95_latency_ms is not None else None,
     )
 
 
@@ -188,6 +193,10 @@ def report_to_markdown(report: Report) -> str:
     ]
     rows += [("tier_share.%s" % t, v) for t, v in report.tier_shares.items()]
     rows += [("cost_per_1000_threads", report.cost_per_1000_threads)]
+    if report.total_usd_spent is not None:
+        rows += [("total_usd_spent", report.total_usd_spent)]
+    if report.p95_latency_ms is not None:
+        rows += [("p95_latency_ms.%s" % t, v) for t, v in report.p95_latency_ms.items()]
     rows += [("price.%s" % t, v) for t, v in report.prices.items()]
     rows += [("prices_are_placeholders", report.prices_are_placeholders)]
     lines += ["| %s | %s |" % (k, _fmt(v)) for k, v in rows]

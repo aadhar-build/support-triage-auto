@@ -12,12 +12,13 @@ import argparse
 import math
 import random
 import sys
-from typing import List, Optional
+from pathlib import Path
+from typing import Dict, List, Optional
 
 from triage.cheap_tier import CheapTier
 from triage.evaluate import GoldFileError, load_gold, report_to_json, report_to_markdown, score
 from triage.loader import HeaderError
-from triage.router import DEFAULT_CONFIDENCE_THRESHOLD, route_threads
+from triage.router import DEFAULT_CONFIDENCE_THRESHOLD, RoutedThread, route_threads
 from triage.split import DEFAULT_SPLIT_PATH, SPLIT_NAMES, SplitConfigError, load_split_config, \
     split_threads
 from triage.threads import build_threads
@@ -45,6 +46,13 @@ def _parser() -> argparse.ArgumentParser:
     p.add_argument("--price-cheap", type=float, default=PLACEHOLDER_PRICES["cheap"])
     p.add_argument("--price-larger", type=float, default=PLACEHOLDER_PRICES["larger"])
     p.add_argument("--price-agent", type=float, default=PLACEHOLDER_PRICES["agent"])
+    p.add_argument("--tier-mode", choices=("fake", "mock", "live"), default="fake")
+    p.add_argument("--baseline-only", action="store_true")
+    p.add_argument("--max-run-usd", type=float, default=5.0)
+    p.add_argument("--monthly-cap-usd", type=float, default=20.0)
+    p.add_argument("--budget-ledger", default=None)
+    p.add_argument("--larger-model", default="claude-haiku-5-5")
+    p.add_argument("--agent-model", default="claude-sonnet-5-5")
     return p
 
 
@@ -57,6 +65,10 @@ def _run(args) -> str:
     for name, price in prices.items():
         if not math.isfinite(price) or price < 0:
             raise _Fail("--price-%s must be a finite number >= 0, got %r" % (name, price))
+    if not math.isfinite(args.max_run_usd) or not (0.0 <= args.max_run_usd <= 20.0):
+        raise _Fail("--max-run-usd must be in [0, 20], got %r" % args.max_run_usd)
+    if not math.isfinite(args.monthly_cap_usd) or not (0.0 <= args.monthly_cap_usd <= 20.0):
+        raise _Fail("--monthly-cap-usd must be in [0, 20], got %r" % args.monthly_cap_usd)
 
     try:
         gold = load_gold(args.gold)
@@ -90,13 +102,53 @@ def _run(args) -> str:
                   key=lambda t: t.root_tweet_id)
     sample = random.Random(args.seed).sample(kept, min(args.sample_size, len(kept)))
 
-    routed = route_threads(sample, CheapTier(prices["cheap"]), FakeLargerTier(
-        price_per_call=prices["larger"]), FakeAgentTier(prices["agent"]),
-        threshold=args.threshold)
+    total_usd_spent: Optional[float] = None
+    p95_latency_ms: Optional[Dict[str, Optional[float]]] = None
+
+    if args.baseline_only:
+        cheap = CheapTier(prices["cheap"])
+        routed = []
+        for t in sample:
+            lab = cheap.label(t)
+            routed.append(RoutedThread(thread_id=t.root_tweet_id, labels=lab,
+                                       cheap_labels=lab, tiers=(cheap.name,)))
+    elif args.tier_mode == "live":
+        from triage.llm_tiers import (
+            BudgetExceededError,
+            BudgetGuard,
+            LlmAgentTier,
+            LlmLargerTier,
+        )
+        try:
+            guard = BudgetGuard(
+                ledger_path=args.budget_ledger,
+                max_run_usd=args.max_run_usd,
+                monthly_cap_usd=args.monthly_cap_usd,
+            )
+            larger = LlmLargerTier(model=args.larger_model, budget_guard=guard)
+            agent = LlmAgentTier(model=args.agent_model, budget_guard=guard)
+            routed = route_threads(sample, CheapTier(prices["cheap"]), larger, agent,
+                                   threshold=args.threshold)
+        except (BudgetExceededError, ValueError, RuntimeError) as e:
+            raise _Fail(str(e))
+        prices = {
+            "cheap": prices["cheap"],
+            "larger": guard.avg_price_per_call("larger"),
+            "agent": guard.avg_price_per_call("agent"),
+        }
+        total_usd_spent = guard.run_spent_usd
+        p95_latency_ms = guard.p95_latency_ms()
+    else:
+        routed = route_threads(sample, CheapTier(prices["cheap"]), FakeLargerTier(
+            price_per_call=prices["larger"]), FakeAgentTier(prices["agent"]),
+            threshold=args.threshold)
+
     report = score(routed, gold, prices, sample_size=args.sample_size, seed=args.seed,
-                   split=args.split, threshold=args.threshold)
+                   split=args.split, threshold=args.threshold,
+                   total_usd_spent=total_usd_spent, p95_latency_ms=p95_latency_ms)
     text = report_to_json(report) if args.format == "json" else report_to_markdown(report)
     try:
+        Path(args.out).parent.mkdir(parents=True, exist_ok=True)
         with open(args.out, "w", encoding="utf-8") as f:
             f.write(text)
     except OSError as e:
